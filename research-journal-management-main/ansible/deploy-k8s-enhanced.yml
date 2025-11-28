@@ -1,0 +1,300 @@
+---
+# Enhanced Kubernetes Deployment Playbook
+- name: Deploy Research Journal Management to Kubernetes
+  hosts: localhost
+  connection: local
+  gather_facts: yes
+  
+  vars:
+    k8s_manifests_dir: "../k8s"
+    namespace: research-journal
+    mysql_password: "{{ lookup('password', '/tmp/mysql_password chars=ascii_letters,digits length=16') }}"
+    backend_replicas: 2
+    frontend_replicas: 2
+    
+  pre_tasks:
+    - name: Check prerequisites
+      block:
+        - name: Check if Docker is installed
+          command: docker --version
+          register: docker_version
+          failed_when: docker_version.rc != 0
+          
+        - name: Check if kubectl is installed
+          command: kubectl version --client
+          register: kubectl_version
+          failed_when: kubectl_version.rc != 0
+          
+        - name: Display versions
+          debug:
+            msg:
+              - "Docker: {{ docker_version.stdout }}"
+              - "Kubectl: {{ kubectl_version.stdout }}"
+  
+  tasks:
+    - name: Kubernetes Cluster Setup
+      block:
+        - name: Check if Minikube is running
+          command: minikube status
+          register: minikube_status
+          ignore_errors: yes
+          
+        - name: Start Minikube if not running
+          command: minikube start --driver=docker --memory=4096 --cpus=2
+          when: minikube_status.rc != 0
+          register: minikube_start
+          
+        - name: Wait for Minikube to be ready
+          pause:
+            seconds: 10
+          when: minikube_start.changed
+          
+        - name: Get Kubernetes context
+          command: kubectl config current-context
+          register: k8s_context
+          
+        - name: Display Kubernetes context
+          debug:
+            msg: "Current context: {{ k8s_context.stdout }}"
+    
+    - name: Docker Image Handling
+      block:
+        - name: Check if backend image exists
+          command: docker images --format "table {{.Repository}}:{{.Tag}}" researchjournalmanagement-backend:latest
+          register: backend_image
+          ignore_errors: yes
+          
+        - name: Load backend image into Minikube
+          command: minikube image load researchjournalmanagement-backend:latest
+          when: backend_image.stdout == ""
+          ignore_errors: yes
+          
+        - name: Check if frontend image exists
+          command: docker images --format "table {{.Repository}}:{{.Tag}}" researchjournalmanagement-frontend:latest
+          register: frontend_image
+          ignore_errors: yes
+          
+        - name: Load frontend image into Minikube
+          command: minikube image load researchjournalmanagement-frontend:latest
+          when: frontend_image.stdout == ""
+          ignore_errors: yes
+          
+        - name: List loaded images
+          command: minikube image ls
+          register: loaded_images
+          ignore_errors: yes
+    
+    - name: Kubernetes Namespace and Secrets
+      block:
+        - name: Create namespace
+          command: kubectl create namespace {{ namespace }}
+          ignore_errors: yes
+          register: namespace_create
+          
+        - name: Display namespace creation result
+          debug:
+            msg: "{{ namespace_create.stdout_lines }}"
+          when: namespace_create.stdout is defined
+          
+        - name: Create MySQL secret
+          command: |
+            kubectl create secret generic mysql-secret \
+            --from-literal=MYSQL_ROOT_PASSWORD=root123 \
+            -n {{ namespace }}
+          ignore_errors: yes
+          register: secret_create
+          
+        - name: Verify secrets
+          command: kubectl get secrets -n {{ namespace }}
+          register: secrets_list
+          
+        - name: Display secrets
+          debug:
+            msg: "{{ secrets_list.stdout_lines }}"
+    
+    - name: Deploy MySQL Database
+      block:
+        - name: Apply MySQL deployment manifest
+          command: kubectl apply -f {{ k8s_manifests_dir }}/mysql-deployment.yml -n {{ namespace }}
+          register: mysql_deploy
+          
+        - name: Display MySQL deployment result
+          debug:
+            msg: "{{ mysql_deploy.stdout_lines }}"
+          
+        - name: Wait for MySQL pod to be ready
+          command: kubectl wait --for=condition=ready pod -l app=mysql --timeout=300s -n {{ namespace }}
+          register: mysql_ready
+          
+        - name: Display MySQL status
+          debug:
+            msg: "MySQL is ready"
+          when: mysql_ready.rc == 0
+          
+        - name: Get MySQL pod details
+          command: kubectl describe pod -l app=mysql -n {{ namespace }}
+          register: mysql_details
+          
+        - name: Display MySQL details
+          debug:
+            msg: "{{ mysql_details.stdout_lines[:20] }}"
+    
+    - name: Deploy Backend Application
+      block:
+        - name: Apply Backend deployment manifest
+          command: kubectl apply -f {{ k8s_manifests_dir }}/backend-deployment.yml -n {{ namespace }}
+          register: backend_deploy
+          
+        - name: Display Backend deployment result
+          debug:
+            msg: "{{ backend_deploy.stdout_lines }}"
+          
+        - name: Wait for Backend pods to be ready
+          command: kubectl wait --for=condition=ready pod -l app=backend --timeout=300s -n {{ namespace }}
+          register: backend_ready
+          
+        - name: Display Backend status
+          debug:
+            msg: "Backend is ready"
+          when: backend_ready.rc == 0
+          
+        - name: Get Backend pod details
+          command: kubectl describe pod -l app=backend -n {{ namespace }}
+          register: backend_details
+          
+        - name: Display Backend details
+          debug:
+            msg: "{{ backend_details.stdout_lines[:20] }}"
+    
+    - name: Deploy Frontend Application
+      block:
+        - name: Apply Frontend deployment manifest
+          command: kubectl apply -f {{ k8s_manifests_dir }}/frontend-deployment.yml -n {{ namespace }}
+          register: frontend_deploy
+          
+        - name: Display Frontend deployment result
+          debug:
+            msg: "{{ frontend_deploy.stdout_lines }}"
+          
+        - name: Wait for Frontend pods to be ready
+          command: kubectl wait --for=condition=ready pod -l app=frontend --timeout=300s -n {{ namespace }}
+          register: frontend_ready
+          
+        - name: Display Frontend status
+          debug:
+            msg: "Frontend is ready"
+          when: frontend_ready.rc == 0
+          
+        - name: Get Frontend pod details
+          command: kubectl describe pod -l app=frontend -n {{ namespace }}
+          register: frontend_details
+          
+        - name: Display Frontend details
+          debug:
+            msg: "{{ frontend_details.stdout_lines[:20] }}"
+    
+    - name: Deployment Verification
+      block:
+        - name: Get all pods status
+          command: kubectl get pods -n {{ namespace }} -o wide
+          register: pods_status
+          
+        - name: Display all pods
+          debug:
+            msg: "{{ pods_status.stdout_lines }}"
+          
+        - name: Get all services
+          command: kubectl get services -n {{ namespace }} -o wide
+          register: services_status
+          
+        - name: Display all services
+          debug:
+            msg: "{{ services_status.stdout_lines }}"
+          
+        - name: Get all deployments
+          command: kubectl get deployments -n {{ namespace }}
+          register: deployments_status
+          
+        - name: Display all deployments
+          debug:
+            msg: "{{ deployments_status.stdout_lines }}"
+          
+        - name: Get persistent volume claims
+          command: kubectl get pvc -n {{ namespace }}
+          register: pvc_status
+          
+        - name: Display PVCs
+          debug:
+            msg: "{{ pvc_status.stdout_lines }}"
+    
+    - name: Service Access Information
+      block:
+        - name: Get Frontend URL (Minikube)
+          command: minikube service frontend --url -n {{ namespace }}
+          register: frontend_url
+          ignore_errors: yes
+          
+        - name: Display Frontend URL
+          debug:
+            msg: "Frontend URL: {{ frontend_url.stdout }}"
+          when: frontend_url.rc == 0
+          
+        - name: Display port-forward commands
+          debug:
+            msg: |
+              To access services locally, use:
+              
+              Frontend (port 3000):
+              kubectl port-forward -n {{ namespace }} svc/frontend 3000:80
+              
+              Backend API (port 8080):
+              kubectl port-forward -n {{ namespace }} svc/backend 8080:8080
+              
+              Then visit: http://localhost:3000
+    
+    - name: Health Checks
+      block:
+        - name: Check backend health endpoint
+          command: |
+            kubectl exec -n {{ namespace }} $(kubectl get pod -l app=backend -n {{ namespace }} -o jsonpath="{.items[0].metadata.name}") \
+            -- wget -O- http://localhost:8080/actuator/health 2>/dev/null || echo "Health check endpoint not available"
+          ignore_errors: yes
+          register: health_check
+          
+        - name: Display health check result
+          debug:
+            msg: "{{ health_check.stdout_lines }}"
+          when: health_check.stdout is defined
+  
+  post_tasks:
+    - name: Deployment Summary
+      debug:
+        msg: |
+          ========================================
+          Deployment Complete!
+          ========================================
+          Namespace: {{ namespace }}
+          
+          Services:
+          - Frontend: http://localhost:3000 (use port-forward)
+          - Backend: http://localhost:8080 (use port-forward)
+          - MySQL: mysql:3306 (internal)
+          
+          Next Steps:
+          1. Port-forward services:
+             kubectl port-forward -n {{ namespace }} svc/frontend 3000:80
+          
+          2. View logs:
+             kubectl logs -l app=backend -n {{ namespace }}
+          
+          3. Access shell in pod:
+             kubectl exec -it <pod-name> -n {{ namespace }} -- /bin/sh
+          
+          4. Clean up:
+             kubectl delete namespace {{ namespace }}
+          ========================================
+
+  handlers:
+    - name: restart minikube
+      command: minikube restart
+      listen: restart_minikube

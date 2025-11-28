@@ -1,0 +1,136 @@
+---
+# Kubernetes Cleanup Playbook
+- name: Clean up Research Journal Management from Kubernetes
+  hosts: localhost
+  connection: local
+  gather_facts: no
+  
+  vars:
+    namespace: research-journal
+    backup_dir: "./backups"
+  
+  pre_tasks:
+    - name: Confirm cleanup
+      pause:
+        prompt: |
+          WARNING: This will delete all resources in the '{{ namespace }}' namespace.
+          
+          This includes:
+          - All Pods
+          - All Deployments
+          - All Services
+          - All Persistent Volume Claims
+          - All ConfigMaps
+          - All Secrets
+          
+          Enter 'yes' to confirm deletion, or press Ctrl+C to cancel:
+      register: confirm_delete
+      
+    - name: Abort if not confirmed
+      fail:
+        msg: "Cleanup cancelled by user"
+      when: confirm_delete.user_input != 'yes'
+  
+  tasks:
+    - name: Backup Database (Optional)
+      block:
+        - name: Create backup directory
+          file:
+            path: "{{ backup_dir }}"
+            state: directory
+          
+        - name: Get current date
+          set_fact:
+            backup_date: "{{ ansible_date_time.iso8601_basic_short }}"
+          
+        - name: Backup MySQL database
+          command: |
+            kubectl exec -n {{ namespace }} $(kubectl get pod -l app=mysql -n {{ namespace }} -o jsonpath="{.items[0].metadata.name}") \
+            -- mysqldump -u root -proot123 --all-databases > {{ backup_dir }}/mysql-backup-{{ backup_date }}.sql
+          ignore_errors: yes
+          register: backup_result
+          
+        - name: Display backup result
+          debug:
+            msg: "Database backup created: {{ backup_dir }}/mysql-backup-{{ backup_date }}.sql"
+          when: backup_result.rc == 0
+    
+    - name: Scale Down Deployments
+      block:
+        - name: Scale down backend
+          command: kubectl scale deployment/backend --replicas=0 -n {{ namespace }}
+          ignore_errors: yes
+          
+        - name: Scale down frontend
+          command: kubectl scale deployment/frontend --replicas=0 -n {{ namespace }}
+          ignore_errors: yes
+          
+        - name: Scale down MySQL
+          command: kubectl scale deployment/mysql --replicas=0 -n {{ namespace }}
+          ignore_errors: yes
+          
+        - name: Wait for pods to terminate
+          pause:
+            seconds: 10
+    
+    - name: Delete Resources
+      block:
+        - name: Get resource list before deletion
+          command: kubectl get all -n {{ namespace }}
+          register: resources_before
+          
+        - name: Display resources to be deleted
+          debug:
+            msg: "{{ resources_before.stdout_lines }}"
+          
+        - name: Delete namespace (this will delete all resources in it)
+          command: kubectl delete namespace {{ namespace }} --ignore-not-found=true
+          register: delete_result
+          
+        - name: Display deletion result
+          debug:
+            msg: "{{ delete_result.stdout_lines }}"
+          
+        - name: Wait for namespace to be deleted
+          command: kubectl get namespace {{ namespace }}
+          register: ns_status
+          retries: 30
+          delay: 2
+          until: ns_status.rc != 0
+          failed_when: false
+    
+    - name: Verify Cleanup
+      block:
+        - name: List remaining namespaces
+          command: kubectl get namespaces
+          register: namespaces
+          
+        - name: Display namespaces
+          debug:
+            msg: "{{ namespaces.stdout_lines }}"
+          
+        - name: Verify namespace is deleted
+          assert:
+            that:
+              - "namespace not in namespaces.stdout"
+            fail_msg: "Namespace {{ namespace }} still exists!"
+            success_msg: "Namespace {{ namespace }} successfully deleted"
+    
+    - name: Cleanup Complete
+      debug:
+        msg: |
+          ========================================
+          Cleanup Complete!
+          ========================================
+          
+          All resources in namespace '{{ namespace }}' have been deleted.
+          
+          Database backups (if created) are in: {{ backup_dir }}/
+          
+          To delete Minikube:
+          minikube delete
+          
+          To delete Docker images:
+          docker rmi researchjournalmanagement-backend:latest
+          docker rmi researchjournalmanagement-frontend:latest
+          ========================================
